@@ -1,0 +1,91 @@
+name: Update Linux release
+
+on:
+  schedule:
+    - cron: '0 16 * * 1-4'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+concurrency: update-linux
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      PR_BRANCH: automation/update-linux-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          submodules: true
+      - name: Check out the latest final release
+        id: release
+        working-directory: linux
+        shell: bash
+        run: |
+          tag=$(git ls-remote --exit-code --refs --tags --sort=-version:refname origin 'refs/tags/v*' |
+            awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+$/ && !tag { tag = $2 }
+                 END { sub(/^refs\/tags\//, "", tag); print tag }')
+          if [[ -z "$tag" ]]; then
+            echo '::error::No final Linux release tag found'
+            exit 1
+          fi
+
+          git fetch --no-tags --depth=1 origin "refs/tags/$tag"
+          git checkout --detach FETCH_HEAD
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - name: Open or update pull request
+        id: pull-request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        shell: bash
+        run: |
+          if [[ $(git -C linux rev-parse HEAD) == $(git rev-parse HEAD:linux) ]]; then
+            echo "The default branch already uses Linux $RELEASE_TAG"
+            exit 0
+          fi
+
+          branch_ref="refs/heads/$PR_BRANCH"
+          pr_number=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "base=$BASE_BRANCH" -f "head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" \
+            --jq '.[0].number // empty')
+          if [[ -n "$pr_number" ]]; then
+            git fetch --no-tags --depth=1 --no-recurse-submodules origin "$branch_ref"
+            git switch --detach --no-recurse-submodules FETCH_HEAD
+            push_options=()
+          else
+            remote_ref=$(git ls-remote --refs origin "$branch_ref")
+            push_options=("--force-with-lease=$branch_ref:${remote_ref%%[[:space:]]*}")
+          fi
+
+          git add -- linux
+          if git diff --cached --quiet -- linux; then
+            echo "The pull request already uses Linux $RELEASE_TAG"
+            exit 0
+          fi
+
+          git -c user.name='Weizhao Ouyang' -c user.email='o451686892@gmail.com' \
+            commit --signoff -m "linux: update to $RELEASE_TAG"
+          git push "${push_options[@]}" origin "HEAD:$branch_ref"
+
+          title="Update Linux to $RELEASE_TAG"
+          body="Update the \`linux\` submodule to the upstream mainline release \`$RELEASE_TAG\`."
+          if [[ -n "$pr_number" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr_number" \
+              -f "title=$title" -f "body=$body" --silent
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$PR_BRANCH" \
+              --title "$title" --body "$body"
+          fi
+          printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+      - name: Build the updated kernel
+        if: steps.pull-request.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$PR_BRANCH"
